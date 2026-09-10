@@ -87,6 +87,57 @@ def build_windows(
     return x_values, y_values, np.asarray(engine_ids, dtype=np.int64)
 
 
+def build_censored_validation_windows(
+    frame: pd.DataFrame,
+    feature_columns: list[str],
+    window_size: int,
+    rul_cap: int,
+    samples_per_engine: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Create held-out windows ending before each validation engine fails."""
+    if window_size < 1 or rul_cap < 1 or samples_per_engine < 1:
+        raise ValueError("Window size, RUL cap, and samples per engine must be positive")
+    if frame.empty:
+        raise ValueError("Cannot create validation windows from an empty dataframe")
+
+    rng = np.random.default_rng(seed)
+    windows: list[np.ndarray] = []
+    targets: list[float] = []
+    engine_ids: list[int] = []
+    ordered = frame.sort_values(["unit_id", "cycle"])
+    for engine_id, group in ordered.groupby("unit_id", sort=True):
+        values = group[feature_columns].to_numpy(dtype=np.float32)
+        cycles = group["cycle"].to_numpy(dtype=np.int64)
+        remaining_cycles = cycles[-1] - cycles
+        eligible_indices = np.flatnonzero(
+            (remaining_cycles >= 1)
+            & (remaining_cycles <= rul_cap)
+            & (np.arange(1, len(values) + 1) >= window_size)
+        )
+        if eligible_indices.size == 0:
+            raise ValueError(
+                f"Engine {engine_id} has no eligible pre-failure validation window"
+            )
+
+        selected_indices = rng.choice(
+            eligible_indices,
+            size=samples_per_engine,
+            replace=eligible_indices.size < samples_per_engine,
+        )
+        for end_index in selected_indices:
+            start_index = end_index + 1 - window_size
+            windows.append(values[start_index : end_index + 1])
+            targets.append(float(remaining_cycles[end_index]))
+            engine_ids.append(int(engine_id))
+
+    return (
+        np.stack(windows).astype(np.float32),
+        np.asarray(targets, dtype=np.float32),
+        np.asarray(engine_ids, dtype=np.int64),
+    )
+
+
 def prepare_arrays(
     train: pd.DataFrame,
     test: pd.DataFrame,
@@ -95,6 +146,7 @@ def prepare_arrays(
     rul_cap: int,
     validation_fraction: float,
     seed: int,
+    validation_samples_per_engine: int = 5,
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Build train/validation/test windows with training-only feature scaling."""
     training_ids, validation_ids = split_engine_ids(
@@ -123,12 +175,20 @@ def prepare_arrays(
     scaled_train[feature_columns] = scaler.transform(labeled_train[feature_columns])
     scaled_test[feature_columns] = scaler.transform(test[feature_columns])
 
+    scaled_training_frame = scaled_train[scaled_train["unit_id"].isin(training_ids)]
     validation_frame = scaled_train[scaled_train["unit_id"].isin(validation_ids)]
     x_train, y_train, _ = build_windows(
-        training_frame, feature_columns, window_size, "rul"
+        scaled_training_frame, feature_columns, window_size, "rul"
     )
-    x_validation, y_validation, _ = build_windows(
-        validation_frame, feature_columns, window_size, "rul"
+    x_validation, y_validation, validation_engine_ids = (
+        build_censored_validation_windows(
+            validation_frame,
+            feature_columns,
+            window_size,
+            rul_cap,
+            validation_samples_per_engine,
+            seed,
+        )
     )
     x_test, _, test_engine_ids = build_windows(
         scaled_test, feature_columns, window_size
@@ -141,6 +201,7 @@ def prepare_arrays(
         "y_train": y_train,
         "x_validation": x_validation,
         "y_validation": y_validation,
+        "validation_engine_ids": validation_engine_ids,
         "x_test": x_test,
         "y_test": test_rul.to_numpy(dtype=np.float32),
         "test_engine_ids": test_engine_ids,
@@ -150,6 +211,7 @@ def prepare_arrays(
         "window_size": window_size,
         "rul_cap": rul_cap,
         "validation_fraction": validation_fraction,
+        "validation_samples_per_engine": validation_samples_per_engine,
         "seed": seed,
         "training_engine_ids": training_ids,
         "validation_engine_ids": validation_ids,
@@ -158,6 +220,7 @@ def prepare_arrays(
         "scaler_scale": scaler.scale_.tolist(),
         "train_windows": int(len(x_train)),
         "validation_windows": int(len(x_validation)),
+        "validation_engines": len(validation_ids),
         "test_engines": int(len(x_test)),
     }
     return arrays, metadata
@@ -171,6 +234,7 @@ def preprocess(
     rul_cap: int = 125,
     validation_fraction: float = 0.2,
     seed: int = 42,
+    validation_samples_per_engine: int = 5,
 ) -> dict:
     """Run FD001 preprocessing and save compressed arrays and metadata."""
     train, test, test_rul = load_fd001(data_dir)
@@ -182,6 +246,7 @@ def preprocess(
         rul_cap,
         validation_fraction,
         seed,
+        validation_samples_per_engine,
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +265,7 @@ def main() -> None:
     parser.add_argument("--rul-cap", type=int, default=125)
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--validation-samples-per-engine", type=int, default=5)
     arguments = parser.parse_args()
 
     metadata = preprocess(
@@ -210,6 +276,7 @@ def main() -> None:
         arguments.rul_cap,
         arguments.validation_fraction,
         arguments.seed,
+        arguments.validation_samples_per_engine,
     )
     print(
         f"Preprocessing complete: {metadata['train_windows']} training windows, "

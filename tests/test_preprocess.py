@@ -6,6 +6,7 @@ import pandas as pd
 from cmapss_pipeline.data import CMAPSS_COLUMNS
 from cmapss_pipeline.preprocess import (
     add_rul_targets,
+    build_censored_validation_windows,
     build_windows,
     prepare_arrays,
     split_engine_ids,
@@ -55,6 +56,30 @@ class PreprocessTests(unittest.TestCase):
         np.testing.assert_allclose(targets, [2.0, 1.0, 0.0, 0.0])
         np.testing.assert_array_equal(engine_ids, [1, 1, 1, 2])
 
+    def test_validation_windows_are_truncated_before_failure(self):
+        frame = pd.DataFrame(
+            {
+                "unit_id": [7] * 6,
+                "cycle": [1, 2, 3, 4, 5, 6],
+                "value": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+
+        windows, targets, engine_ids = build_censored_validation_windows(
+            frame,
+            ["value"],
+            window_size=3,
+            rul_cap=5,
+            samples_per_engine=5,
+            seed=42,
+        )
+
+        self.assertEqual(windows.shape, (5, 3, 1))
+        self.assertTrue(np.all(targets >= 1))
+        self.assertTrue(np.all(targets <= 3))
+        np.testing.assert_array_equal(engine_ids, [7] * 5)
+        np.testing.assert_allclose(windows[:, -1, 0] + targets, 6.0)
+
     def test_preparation_fits_scaler_on_training_engines_only(self):
         rows = []
         for engine_id in range(1, 5):
@@ -93,6 +118,23 @@ class PreprocessTests(unittest.TestCase):
         self.assertAlmostEqual(metadata["scaler_mean"][-1], training_values.mean())
         self.assertEqual(arrays["x_test"].shape, (2, 2, 4))
         np.testing.assert_allclose(arrays["y_test"], [150, 5])
+        self.assertEqual(arrays["x_validation"].shape, (5, 2, 4))
+        self.assertEqual(arrays["y_validation"].tolist(), [1.0] * 5)
+        self.assertEqual(
+            arrays["validation_engine_ids"].tolist(),
+            [metadata["validation_engine_ids"][0]] * 5,
+        )
+        first_training_engine = min(metadata["training_engine_ids"])
+        first_sensor_value = train.loc[
+            (train["unit_id"] == first_training_engine) & (train["cycle"] == 1),
+            "sensor_1",
+        ].iloc[0]
+        expected_scaled_value = (
+            first_sensor_value - metadata["scaler_mean"][-1]
+        ) / metadata["scaler_scale"][-1]
+        self.assertAlmostEqual(
+            float(arrays["x_train"][0, 0, -1]), expected_scaled_value, places=6
+        )
 
 
 if __name__ == "__main__":
