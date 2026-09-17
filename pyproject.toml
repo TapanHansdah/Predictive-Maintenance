@@ -14,5 +14,9 @@ dependencies = [
     "matplotlib>=3.7",
 ]
 
+[project.optional-dependencies]
+train = ["torch>=2.2", "onnx>=1.15"]
+inference = ["onnxruntime>=1.18"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
