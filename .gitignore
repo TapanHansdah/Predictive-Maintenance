@@ -12,6 +12,15 @@ data/processed/*
 !data/processed/.gitkeep
 outputs/*
 !outputs/.gitkeep
+rul_artifacts/
+/build/
+cpp/build/
+cpp/vcpkg_installed/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
 
 # Editor and OS files
 .vscode/
